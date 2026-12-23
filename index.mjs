@@ -5,6 +5,8 @@ import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, downlo
 import QRCode from "qrcode";
 import pino from "pino";
 import fs from "node:fs";
+import { createHealth } from "./health.mjs";
+import { createGuard } from "./guard.mjs";
 
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.API_KEY;
@@ -29,6 +31,14 @@ let sock = null;
 let state = "CONECTANDO";
 let qrDataUrl = null;
 let myPhone = null;
+const health = createHealth();
+// Bloqueo de seguridad de envíos: sobrevive a reinicios y solo se quita con /unblock (desde CoraSys).
+const GUARD_FILE = (process.env.AUTH_DIR || "/data/auth") + "/../guard.json";
+const guard = createGuard({
+  load: () => { try { return JSON.parse(fs.readFileSync(GUARD_FILE, "utf8")); } catch { return null; } },
+  save: (v) => { try { if (v) fs.writeFileSync(GUARD_FILE, JSON.stringify(v)); else fs.rmSync(GUARD_FILE, { force: true }); } catch (e) { console.error("No se pudo guardar el bloqueo:", e.message); } },
+});
+const isIndividual = (jid) => jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid");
 const sentByBot = new Set(); // IDs enviados por el bot: no deben activar la pausa humana
 // Caché de mensajes enviados: WhatsApp pide reenviarlos cuando otro dispositivo no puede descifrarlos
 // ("Esperando el mensaje"). Sin esto, el mensaje queda atascado para siempre.
@@ -58,7 +68,7 @@ const chatOf = new Map();
 try { for (const [k, v] of JSON.parse(fs.readFileSync(CHATS_FILE, "utf8"))) chatOf.set(k, v); } catch {}
 let chatsTimer = null;
 function rememberChat(phone, jid) {
-  if (!phone || !jid || chatOf.get(phone) === jid) return;
+  if (!phone || !jid || !isIndividual(jid) || chatOf.get(phone) === jid) return;
   chatOf.set(phone, jid);
   clearTimeout(chatsTimer);
   chatsTimer = setTimeout(() => { try { fs.writeFileSync(CHATS_FILE, JSON.stringify([...chatOf])); } catch (e) { console.error("No se pudo guardar chats:", e.message); } }, 500);
@@ -82,12 +92,14 @@ function phoneOf(key) {
   return alt ? digits(alt.split("@")[0]) : null;
 }
 
+
 async function forward(payload) {
   for (let i = 0; i < 4; i++) {
     try {
-      const r = await fetch(WEBHOOK, { method: "POST", headers: { "x-api-key": API_KEY, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const r = await fetch(WEBHOOK, { method: "POST", headers: { "x-api-key": API_KEY, "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(20000) });
+      health.delivery(r.status);
       if (r.ok || (r.status >= 400 && r.status < 500)) return;
-    } catch (e) { log.warn(e); }
+    } catch { health.delivery(0); console.warn("Entrega a CoraSys interrumpida o agotada"); }
     await new Promise((r) => setTimeout(r, 1000 * 2 ** i)); // reintento con backoff
   }
   console.error("No se pudo entregar el mensaje", payload.id);
@@ -106,9 +118,14 @@ let starting = false;
 async function start() {
   if (starting) return;
   starting = true;
+  state = "CONECTANDO";
   try {
     if (sock) { try { sock.ev.removeAllListeners(); sock.end(undefined); } catch {} sock = null; }
     await connect();
+  } catch {
+    state = "DESCONECTADO";
+    console.error("No se pudo iniciar la conexión; se reintentará");
+    scheduleReconnect(10000);
   } finally { starting = false; }
 }
 let reconnectTimer = null;
@@ -126,8 +143,9 @@ async function connect() {
   const current = sock;
   sock.ev.on("creds.update", async () => { try { await saveCreds(); } catch (e) { console.error(`[c${conn}] No se pudieron guardar credenciales:`, e.message); } });
   sock.ev.on("connection.update", async (u) => {
+    if (current !== sock) return;
     if (u.qr) { state = "ESPERANDO_QR"; qrDataUrl = await QRCode.toDataURL(u.qr, { margin: 1, width: 320 }); }
-    if (u.connection === "open") { state = "CONECTADO"; qrDataUrl = null; myPhone = digits(sock.user?.id?.split(":")[0]); console.log(`[c${conn}] Conectado`, myPhone); }
+    if (u.connection === "open") { state = "CONECTADO"; health.opened(); qrDataUrl = null; myPhone = digits(sock.user?.id?.split(":")[0]); console.log(`[c${conn}] Conectado`, myPhone); }
     if (u.connection === "close") {
       if (current !== sock) return; // conexión vieja: ignorar
       const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -138,19 +156,29 @@ async function connect() {
     }
   });
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (current !== sock) return;
+    health.event();
     if (type !== "notify" && type !== "append") return;
     for (const m of messages) {
       const id = m.key.id;
       if (m.message) remember(id, m.message);
       const jid = m.key.remoteJid || "";
-      if (!m.message || jid.endsWith("@g.us") || jid === "status@broadcast" || jid.endsWith("@newsletter")) continue;
+      // Solo chats individuales: nunca grupos, difusión, estados ni canales.
+      if (!m.message || !isIndividual(jid)) continue;
       if (m.key.fromMe && sentByBot.has(id)) { sentByBot.delete(id); continue; }
       const from = phoneOf(m.key);
-      if (!from) continue;
+      if (!from) { health.unknown(); continue; }
+      // Al reconectar, WhatsApp reenvía mensajes viejos: sin hora o con más de 3 minutos no pausan ni se contestan.
+      const ts = Number(m.messageTimestamp?.toNumber?.() ?? m.messageTimestamp) || 0;
+      if (guard.timeProblem(ts)) { health.stale(); rememberChat(from, jid); continue; }
+      // El historial sincronizado ("append") nunca autoriza una respuesta al cliente.
+      if (!m.key.fromMe && type !== "notify") { health.stale(); rememberChat(from, jid); continue; }
+      health.message();
       rememberChat(from, jid);
+      if (!m.key.fromMe) guard.inbound(id, from, ts);
       const msg = m.message.ephemeralMessage?.message || m.message;
       const text = msg.conversation || msg.extendedTextMessage?.text || msg.imageMessage?.caption || msg.documentMessage?.caption || undefined;
-      const payload = { id, from, fromMe: !!m.key.fromMe, type: "other", text };
+      const payload = { id, from, fromMe: !!m.key.fromMe, type: "other", text, ts };
       if (msg.conversation || msg.extendedTextMessage) payload.type = "text";
       else if (msg.locationMessage) {
         const l = msg.locationMessage;
@@ -176,21 +204,29 @@ http.createServer(async (req, res) => {
   if (req.url === "/health") return json(res, 200, { ok: true });
   if (req.headers["x-api-key"] !== API_KEY) return json(res, 401, { error: "unauthorized" });
   try {
-    if (req.method === "GET" && req.url === "/status") return json(res, 200, { state, phone: myPhone, qr: qrDataUrl, conexion: connSeq, erroresCifrado: signalStats.noise });
+    if (req.method === "GET" && req.url === "/status") return json(res, 200, { state, phone: myPhone, qr: qrDataUrl, conexion: connSeq, erroresCifrado: signalStats.noise, salud: health.snapshot(state), proteccion: guard.status() });
     if (req.method === "POST" && req.url === "/send") {
-      const { to, text } = JSON.parse(await readBody(req));
+      const { to, text, replyTo } = JSON.parse(await readBody(req));
       if (state !== "CONECTADO") return json(res, 503, { error: "WhatsApp no conectado" });
       const jid = chatOf.get(digits(to)) || `${digits(to)}@s.whatsapp.net`;
+      if (!isIndividual(jid)) return json(res, 409, { error: "destino no permitido", motivo: "DESTINO" });
+      // Sin un mensaje reciente de ese mismo cliente no sale nada: destino y texto solos no bastan.
+      const permiso = guard.authorize(digits(to), String(replyTo || ""));
+      if (!permiso.ok) { console.warn(`[c${connSeq}] Envío rechazado: ${permiso.motivo}`); return json(res, 409, { error: "envío no autorizado", motivo: permiso.motivo }); }
+      let enviado = false;
       await enqueue(jid, async () => {
         await sock.sendPresenceUpdate("composing", jid).catch(() => {});
         await new Promise((r) => setTimeout(r, Math.min(3000, 800 + String(text).length * 15))); // tipeo natural
+        if (!guard.stillFresh(String(replyTo))) { console.warn(`[c${connSeq}] Envío descartado: venció o se bloqueó antes de salir`); return; }
         const sent = await sock.sendMessage(jid, { text: String(text).slice(0, 4000) });
+        enviado = true;
         if (sent?.key?.id) { sentByBot.add(sent.key.id); remember(sent.key.id, sent.message); }
         console.log(`[c${connSeq}] Enviado a ${jid.endsWith("@lid") ? "lid" : "número"} id=${sent?.key?.id}`);
         await sock.sendPresenceUpdate("paused", jid).catch(() => {});
       });
-      return json(res, 200, { ok: true });
+      return enviado ? json(res, 200, { ok: true }) : json(res, 409, { error: "envío no autorizado", motivo: "VENCIDO" });
     }
+    if (req.method === "POST" && req.url === "/unblock") { guard.unblock(); return json(res, 200, { ok: true }); }
     if (req.method === "POST" && req.url === "/logout") { await sock?.logout().catch(() => {}); return json(res, 200, { ok: true }); }
     if (req.method === "POST" && req.url === "/restart") { scheduleReconnect(100); return json(res, 200, { ok: true }); }
     json(res, 404, { error: "not found" });
@@ -198,3 +234,11 @@ http.createServer(async (req, res) => {
 }).listen(PORT, () => console.log("Puente QR en puerto", PORT));
 
 start();
+// Lack of events is a suspicion, not proof of failure. Recovery is rate-limited,
+// uses the existing session and never runs while waiting for a QR.
+setInterval(() => {
+  if (starting || reconnectTimer && state !== "CONECTADO" || !health.shouldRestart(state)) return;
+  health.restarting();
+  console.warn("Sin eventos de WhatsApp durante 5 minutos; renovando conexión");
+  scheduleReconnect(100);
+}, 30000).unref();
